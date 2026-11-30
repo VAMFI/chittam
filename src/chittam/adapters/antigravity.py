@@ -69,7 +69,8 @@ def _load_full_content_map(full_log_path: Path, needed_steps: set[Any]) -> dict[
 def _collect_repo_votes_from_obj(
     obj: dict,
     repo_index: RepoPathIndex,
-    votes: Counter[str],
+    workspace_votes: Counter[str],
+    path_votes: Counter[str],
     atlas_by_id: dict[str, CanonicalRepo],
 ) -> None:
     """Record canonical repo touches from SYSTEM_MESSAGE workspaces and tool_calls arguments."""
@@ -80,7 +81,8 @@ def _collect_repo_votes_from_obj(
             for m in _ACTIVE_WORKSPACE_LINE_RE.finditer(content):
                 repo = repo_index.match(m.group(1), resolve_path=False)
                 if repo is not None:
-                    votes[repo.project_id] += 3
+                    workspace_votes[repo.project_id] += 10
+                    atlas_by_id.setdefault(repo.project_id, repo)
         return
 
     tool_calls = obj.get("tool_calls")
@@ -109,20 +111,42 @@ def _collect_repo_votes_from_obj(
             for m in _ABS_PATH_IN_CMD_RE.finditer(val):
                 repo = repo_index.match(m.group(1), resolve_path=False)
                 if repo is not None:
-                    votes[repo.project_id] += 1
+                    path_votes[repo.project_id] += 1
                     atlas_by_id.setdefault(repo.project_id, repo)
 
 
-def _pick_voted_repo(votes: Counter[str], atlas: dict[str, CanonicalRepo]) -> CanonicalRepo | None:
-    if not votes:
+def _is_meta_hub_repo(repo: CanonicalRepo) -> bool:
+    return repo.project_id == "memory-hub" or repo.name.lower() == "memory-hub"
+
+
+def _pick_voted_repo(
+    workspace_votes: Counter[str],
+    path_votes: Counter[str],
+    atlas: dict[str, CanonicalRepo],
+) -> CanonicalRepo | None:
+    if workspace_votes:
+        non_archive_ws = [
+            (cnt, 0 if _is_meta_hub_repo(atlas[pid]) else 1, pid)
+            for pid, cnt in workspace_votes.items()
+            if pid in atlas and atlas[pid].tier != RepoTier.ARCHIVE
+        ]
+        if non_archive_ws:
+            non_archive_ws.sort(reverse=True)
+            return atlas[non_archive_ws[0][2]]
+        best_ws_pid, _ = workspace_votes.most_common(1)[0]
+        return atlas.get(best_ws_pid)
+
+    if not path_votes:
         return None
     non_archive = [
-        (cnt, pid) for pid, cnt in votes.items() if pid in atlas and atlas[pid].tier != RepoTier.ARCHIVE
+        (cnt, pid) for pid, cnt in path_votes.items() if pid in atlas and atlas[pid].tier != RepoTier.ARCHIVE
     ]
     if non_archive:
-        non_archive.sort(reverse=True)
-        return atlas[non_archive[0][1]]
-    best_pid, _ = votes.most_common(1)[0]
+        non_hub = [pair for pair in non_archive if not _is_meta_hub_repo(atlas[pair[1]])]
+        pool = non_hub if non_hub else non_archive
+        pool.sort(reverse=True)
+        return atlas[pool[0][1]]
+    best_pid, _ = path_votes.most_common(1)[0]
     return atlas.get(best_pid)
 
 
@@ -201,7 +225,8 @@ def load_antigravity_docs(cfg: AppConfig, atlas: dict[str, CanonicalRepo]) -> li
             if not t_excl:
                 raw_objs: list[dict] = []
                 needed_full_steps: set[Any] = set()
-                repo_votes: Counter[str] = Counter()
+                workspace_votes: Counter[str] = Counter()
+                path_votes: Counter[str] = Counter()
                 try:
                     with tlog_path.open("r", encoding="utf-8", errors="replace") as fh:
                         for raw_line in fh:
@@ -215,7 +240,9 @@ def load_antigravity_docs(cfg: AppConfig, atlas: dict[str, CanonicalRepo]) -> li
                             if not isinstance(obj, dict):
                                 continue
                             raw_objs.append(obj)
-                            _collect_repo_votes_from_obj(obj, repo_index, repo_votes, atlas)
+                            _collect_repo_votes_from_obj(
+                                obj, repo_index, workspace_votes, path_votes, atlas
+                            )
                             tf = obj.get("truncated_fields")
                             if isinstance(tf, list) and "content" in tf and obj.get("step_index") is not None:
                                 needed_full_steps.add(obj.get("step_index"))
@@ -270,7 +297,7 @@ def load_antigravity_docs(cfg: AppConfig, atlas: dict[str, CanonicalRepo]) -> li
                     if detected_cwd:
                         conv_repo = match_repo_for_path(detected_cwd, atlas)
                     if conv_repo is None:
-                        conv_repo = _pick_voted_repo(repo_votes, atlas)
+                        conv_repo = _pick_voted_repo(workspace_votes, path_votes, atlas)
                     if conv_repo is None:
                         conv_repo = match_repo_from_text(full_text, atlas, early_text=early_text)
                     proj_id = conv_repo.project_id if conv_repo else None

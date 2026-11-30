@@ -49,6 +49,36 @@ def infer_project_family(name: str) -> str:
     return _slugify(cleaned or name)
 
 
+def _remote_repo_key_and_slug(remote_url: str | None) -> tuple[str, str] | None:
+    """Normalize git SSH/HTTPS remote URLs to (org/repo key, family slug)."""
+    if not remote_url:
+        return None
+    raw = remote_url.strip()
+    if not raw:
+        return None
+    path_part = ""
+    if "://" in raw:
+        try:
+            path_part = urlsplit(raw).path
+        except ValueError:
+            return None
+    elif ":" in raw and "@" in raw.split(":", 1)[0]:
+        path_part = raw.split(":", 1)[1]
+    else:
+        path_part = raw
+    cleaned = path_part.strip().strip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4]
+    if not cleaned:
+        return None
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts:
+        return None
+    repo_name = parts[-1]
+    key = "/".join(parts[-2:]).lower() if len(parts) >= 2 else repo_name.lower()
+    return key, _slugify(repo_name)
+
+
 def _sanitize_remote_url(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -301,6 +331,20 @@ def discover_git_repos(cfg: AppConfig) -> dict[str, CanonicalRepo]:
     if discovered_dirs:
         with ThreadPoolExecutor(max_workers=min(8, len(discovered_dirs))) as pool:
             raw_records = list(pool.map(_build_record, discovered_dirs))
+
+    # Unify `family` when 2+ discovered repos share the same remote repository URL.
+    by_remote: dict[str, list[CanonicalRepo]] = {}
+    for record, _base_slug in raw_records:
+        parsed_remote = _remote_repo_key_and_slug(record.remote_url)
+        if parsed_remote is not None:
+            by_remote.setdefault(parsed_remote[0], []).append(record)
+    for group in by_remote.values():
+        if len(group) >= 2:
+            parsed_remote = _remote_repo_key_and_slug(group[0].remote_url)
+            if parsed_remote is not None:
+                shared_family = parsed_remote[1]
+                for rec in group:
+                    rec.family = shared_family
 
     # Group by base_slug so duplicate repo names get deterministic unique project_ids.
     by_slug: dict[str, list[CanonicalRepo]] = {}

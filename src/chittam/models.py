@@ -103,6 +103,11 @@ class PrivacyPolicy(BaseModel):
             "Pods",
             "DerivedData",
             ".cache",
+            "site-packages",
+            "cassettes",
+            "vendor",
+            "third_party",
+            ".terraform",
             "tax",
             "taxes",
         ]
@@ -137,6 +142,8 @@ class PrivacyPolicy(BaseModel):
     max_image_bytes: int = 20_000_000
     max_images_per_sync: int = 40
     max_code_files_per_repo: int = 250
+    max_loose_code_files_per_root: int = 300
+    max_chunks_per_doc: int = 200
     max_embed_chunks_per_sync: int | None = None
     embed_tiers: list[RepoTier] = Field(
         default_factory=lambda: [RepoTier.ACTIVE, RepoTier.REFERENCE]

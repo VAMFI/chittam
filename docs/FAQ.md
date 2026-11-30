@@ -81,7 +81,7 @@ They're good tools, and Chittam works alongside them:
 | **claude-mem** | Automatic session memory | Pull-only (no prompt-cache misses), multi-agent, files and images |
 
 ### Why pull-only instead of auto-injecting memory?
-LLM providers cache the beginning of your prompt. If a memory tool inserts different context every turn, that cache is invalidated and you pay for the whole prompt again. Chittam adds one short, unchanging rule to the system prompt and lets the agent call a tool only when it needs to.
+LLM providers cache the beginning of your prompt. If a memory tool inserts different context every turn, that cache is invalidated and you pay for the whole prompt again. Chittam adds one short, unchanging rule to the system prompt (`model_decision` progressive rule in Antigravity 2.0) and lets the agent call a tool only when it needs to, returning compact inline summaries (`limit=6`, `compact=true` by default) and fetching full chunks on demand via `memory_get_chunk`.
 
 ### Why SQLite + USearch instead of a vector database server?
 Zero Docker and zero background DB daemons. **SQLite WAL** holds FTS5 keyword indexes, metadata, decisions, image captions, and content-deduped `int8` vector blobs (`content_embeddings`) as the single durable source of truth, paired with a single-file **USearch HNSW** index (`vectors.usearch`) for fast ANN search. If `vectors.usearch` is ever deleted, `chittam reindex-vectors` rebuilds it offline in under a second. If USearch isn't installed, it falls back cleanly to `numpy`.

@@ -98,8 +98,10 @@ Everything runs locally. The only network calls go to Ollama on `127.0.0.1`, plu
 | `max_images_per_sync` | 15 | Vision captioning takes about 1 to 17 seconds per image |
 | `max_embed_chunks_per_sync` | 6000 | Embedding runs at roughly 20 to 60 chunks per second on Apple Silicon |
 | `max_code_files_per_repo` | 250 (15 for archived repos) | Old snapshots shouldn't dominate the index |
+| `max_loose_code_files_per_root` | 300 | Caps non-repo vendored or scratch code dumps |
+| `max_chunks_per_doc` | 200 | Prevents single huge generated files from bloating FTS5/vectors |
 | `embed_tiers` | `[active, reference]` | Avoids spending compute embedding old archived clones by default |
-| `max_text_file_bytes` | 512 KB | Skips generated or minified blobs |
+| `max_text_file_bytes` | 512 KB (150 KB for JSON/YAML/CSV) | Skips generated blobs and HTTP test cassettes |
 | `max_pdf_pages` | 40 | Long PDFs are truncated |
 
 **Real-time updates (`chittam watch`):** Uses `watchfiles` (FSEvents on macOS, inotify on Linux) with configurable debouncing (default 1500 ms), ignoring hidden/build directories (`ignore_permission_denied=True`), and calls `sync_changed_paths()` directly on changed files or harness directories.
@@ -155,7 +157,7 @@ The benchmark includes negative queries that fail if any excluded path appears i
 | `reference` | Last commit 46 to 180 days ago |
 | `archive` | Older than 180 days, **or** the path contains `archive`, `backup`, `old`, `copy`, `legacy`, `snapshot`, or month-dated snapshot names |
 
-- Repos are grouped into **families** by stripping suffixes, so `app_old`, `75_app`, and `appNov20` all belong to family `app`.
+- Repos are grouped into **families** by stripping suffixes, so `app_old`, `75_app`, and `appNov20` all belong to family `app`, and multi-checkout clones sharing the same `remote.origin.url` are unified under that remote repository's family slug.
 - When two repos share a name, the plain project id goes to the higher tier, then to the repo under the earlier `scan_roots` entry, then to the most recent commit. The others get a suffix based on their parent folder, such as `app--archives`.
 - Set `manual_override: true` on any entry to pin its tier. Your pin survives future refreshes.
 

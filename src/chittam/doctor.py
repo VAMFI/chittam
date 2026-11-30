@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import importlib.util
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -59,17 +60,30 @@ def _check_database_and_vectors(cfg: AppConfig) -> list[dict[str, Any]]:
 
     legacy = int(stats.get("legacy_embeddings", 0))
     db_mb = round(int(stats["db_size_bytes"]) / (1024 * 1024), 2)
-    db_status = "warn" if legacy > 0 else "ok"
+    freelist_ratio = float(stats.get("freelist_ratio", 0.0) or 0.0)
+    db_warn_reasons: list[str] = []
+    if legacy > 0:
+        db_warn_reasons.append("legacy v0.1 vectors present")
+    if freelist_ratio >= cfg.auto_compact_freelist_ratio and db_mb > 10:
+        db_warn_reasons.append(f"freelist={freelist_ratio:.0%}")
+    if db_mb > 1024:
+        db_warn_reasons.append(f"size={db_mb} MiB > 1024 MiB")
+    db_status = "warn" if db_warn_reasons else "ok"
+    db_hint: str | None = None
+    if legacy > 0:
+        db_hint = "Run `chittam sync && chittam compact` to migrate legacy vectors"
+    elif db_warn_reasons:
+        db_hint = "Run `chittam compact` (and check `privacy.exclude_dir_names` / `scan_roots`) to shrink memory.db"
     checks.append(
         {
             "name": "database",
             "status": db_status,
             "detail": (
-                f"{cfg.db_path} ({db_mb} MiB, docs={stats['documents']}, chunks={stats['chunks']}, "
+                f"{cfg.db_path} ({db_mb} MiB, freelist={freelist_ratio:.1%}, docs={stats['documents']}, chunks={stats['chunks']}, "
                 f"embeddings={stats['embeddings']}, unique={stats['unique_embeddings']}, "
                 f"images={stats['cached_images']}, decisions={stats['active_decisions']}/{stats['decisions']})"
             ),
-            "hint": "Run `chittam sync && chittam compact` to migrate legacy vectors" if legacy > 0 else None,
+            "hint": db_hint,
         }
     )
 
@@ -331,6 +345,25 @@ def _check_background_sync(cfg: AppConfig) -> dict[str, Any]:
     }
 
 
+def _check_cli_path() -> dict[str, Any]:
+    chittam_bin = shutil.which("chittam")
+    mcp_bin = shutil.which("chittam-mcp")
+    if chittam_bin and mcp_bin:
+        return {
+            "name": "cli_path",
+            "status": "ok",
+            "detail": f"chittam={chittam_bin} | chittam-mcp={mcp_bin}",
+            "hint": None,
+        }
+    missing = [name for name, found in (("chittam", chittam_bin), ("chittam-mcp", mcp_bin)) if not found]
+    return {
+        "name": "cli_path",
+        "status": "warn",
+        "detail": f"Not on PATH: {', '.join(missing)}",
+        "hint": "Run `chittam install-cli` (symlinks into ~/.local/bin) and ensure ~/.local/bin is on PATH",
+    }
+
+
 def run_doctor(cfg: AppConfig, *, check_ollama: bool = True) -> dict[str, Any]:
     """Run non-destructive health diagnostics across all Chittam components."""
     checks: list[dict[str, Any]] = [_check_config(cfg)]
@@ -340,6 +373,7 @@ def run_doctor(cfg: AppConfig, *, check_ollama: bool = True) -> dict[str, Any]:
     checks.append(_check_reranker(cfg))
     checks.append(_check_scan_roots(cfg))
     checks.append(_check_harnesses(cfg))
+    checks.append(_check_cli_path())
     checks.append(_check_background_sync(cfg))
 
     errors = sum(1 for c in checks if c["status"] == "error")

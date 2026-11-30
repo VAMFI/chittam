@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "chittam"
-version = "0.2.0"
+version = "0.2.2"
 description = "Chittam — Local-first multimodal semantic memory, temporal decision graph, and canonical project atlas MCP unifying Antigravity, Codex, and Claude Code."
 readme = "README.md"
 license = { text = "MIT" }

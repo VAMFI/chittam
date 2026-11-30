@@ -148,14 +148,25 @@ def _get_store(cfg: AppConfig) -> ChittamStore:
         return store
 
 
-def _compact_result(r: SearchResult) -> dict[str, Any]:
+def _trim_text(value: str, max_chars: int) -> str:
+    if len(value) <= max_chars:
+        return value
+    return value[: max_chars - 3].rstrip() + "..."
+
+
+def _compact_result(r: SearchResult, *, compact: bool = True) -> dict[str, Any]:
     data = r.model_dump(mode="json")
+    l0_cap = 120 if compact else 160
     l0 = str(data.get("l0_summary") or "")
-    if len(l0) > 160:
-        data["l0_summary"] = l0[:157].rstrip() + "..."
+    data["l0_summary"] = _trim_text(l0, l0_cap)
+    if compact:
+        snippet = str(data.get("snippet") or "")
+        data["snippet"] = _trim_text(snippet, 220)
     raw_meta = data.get("metadata") or {}
     if isinstance(raw_meta, dict):
-        data["metadata"] = {k: v for k, v in raw_meta.items() if k in _KEEP_METADATA_KEYS}
+        data["metadata"] = {
+            k: v for k, v in raw_meta.items() if k in _KEEP_METADATA_KEYS and v is not None
+        }
     return data
 
 
@@ -199,10 +210,11 @@ def _try_get_reranker(cfg: AppConfig) -> RerankProvider | None:
 @mcp.tool()
 def memory_search(
     query: str,
-    limit: int = 8,
+    limit: int = 6,
     media_type: str | None = None,
     project_id: str | None = None,
     include_archived: bool = True,
+    compact: bool = True,
 ) -> dict[str, Any]:
     """Hybrid search across code, docs, PDFs, captioned images, threads, and decisions."""
     cfg = _get_config()
@@ -231,7 +243,7 @@ def memory_search(
         "count": len(results),
         "vector_used": q_vec is not None,
         "rerank_used": reranker is not None,
-        "results": [_compact_result(r) for r in results],
+        "results": [_compact_result(r, compact=compact) for r in results],
     }
 
 
@@ -299,7 +311,8 @@ def project_atlas(
 def recall_threads(
     query: str,
     harness: str | None = None,
-    limit: int = 8,
+    limit: int = 6,
+    compact: bool = True,
 ) -> dict[str, Any]:
     """Search prior Antigravity, Codex, and Claude Code threads and agent memories."""
     cfg = _get_config()
@@ -321,7 +334,7 @@ def recall_threads(
         "count": len(results),
         "vector_used": q_vec is not None,
         "rerank_used": reranker is not None,
-        "threads": [_compact_result(r) for r in results],
+        "threads": [_compact_result(r, compact=compact) for r in results],
     }
 
 
@@ -334,9 +347,17 @@ def record_decision(
 ) -> dict[str, Any]:
     """Record a bitemporal architectural decision, superseding any prior active decision on that topic."""
     cfg = _get_config()
+    canonical_pid = project_id.strip()
+    if canonical_pid:
+        atlas = _get_atlas(cfg)
+        low_pid = canonical_pid.lower()
+        for pid in atlas:
+            if pid.lower() == low_pid:
+                canonical_pid = pid
+                break
     store = _get_store(cfg)
     dec = store.record_decision(
-        project_id=project_id,
+        project_id=canonical_pid,
         topic=topic,
         statement=statement,
         source_harness=source_harness,

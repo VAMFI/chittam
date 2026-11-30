@@ -98,6 +98,8 @@ privacy:
   max_images_per_sync: 15          # new image captions per run
   max_embed_chunks_per_sync: 6000  # new unique chunks per run (null = unlimited)
   max_code_files_per_repo: 250
+  max_loose_code_files_per_root: 300  # cap non-repo code dumps per scan root
+  max_chunks_per_doc: 200             # cap per-file chunk explosion on large dumps
 ```
 
 ## 3. Fix which copy of a project counts as current
@@ -123,6 +125,7 @@ Then run `uv run chittam sync` so documents pick up the new tier.
 ## 4. Connect Antigravity, Codex, and Claude Code
 
 ```bash
+uv run chittam install-cli        # optional: put `chittam` and `chittam-mcp` on ~/.local/bin PATH
 uv run chittam install-harnesses
 ```
 
@@ -132,7 +135,7 @@ This does two things cleanly (creating timestamped backups in `~/.local/share/ch
 
 | Agent | MCP Config File | Global Instruction File Updated |
 | :--- | :--- | :--- |
-| Antigravity | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` or `~/.gemini/config/rules/chittam.md` (`trigger: model_decision`) |
 | Codex | `~/.codex/config.toml` | `~/.codex/AGENTS.md` |
 | Claude Code | `~/.claude.json` | `~/.claude/CLAUDE.md` |
 

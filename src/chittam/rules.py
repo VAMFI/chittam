@@ -39,6 +39,15 @@ Chittam is a pull-only local memory server wired over MCP. Keep prompts static t
 5. **Persist durable choices (`record_decision`)**: Save architectural or product decisions so every connected harness shares them.
 """
 
+_ANTIGRAVITY_RULE_FRONTMATTER = (
+    "---\n"
+    "trigger: model_decision\n"
+    'description: "Apply when searching cross-repo context, PDFs, screenshots, prior agent threads, canonical project paths, or durable architectural decisions via Chittam MCP."\n'
+    "---\n\n"
+)
+
+_FRONTMATTER_RE = re.compile(r"^---\n.*?\n---\n*", flags=re.DOTALL)
+
 _BLOCK_PATTERN = re.compile(
     rf"{re.escape(RULE_START_MARKER)}.*?{re.escape(RULE_END_MARKER)}\n?",
     flags=re.DOTALL,
@@ -140,12 +149,18 @@ def install_rules(
 
     block = render_managed_block(chittam_md)
     targets_summary: dict[str, dict[str, Any]] = {}
+    ag_rules_dir = Path(cfg.harnesses.antigravity_rules_dir).expanduser().resolve(strict=False)
 
     for label, target in _resolve_rule_targets(cfg, extra_files):
+        is_ag_dir_rule = (
+            target.name == "chittam.md" and target.parent.resolve(strict=False) == ag_rules_dir
+        )
         if target.exists():
             original_mode = stat.S_IMODE(target.stat().st_mode)
             before = target.read_text(encoding="utf-8")
             after = upsert_managed_block(before, block)
+            if is_ag_dir_rule and not after.lstrip().startswith("---\n"):
+                after = _ANTIGRAVITY_RULE_FRONTMATTER + after.lstrip()
             if after == before:
                 targets_summary[label] = {
                     "status": "unchanged",
@@ -167,7 +182,8 @@ def install_rules(
                     "path": str(target),
                 }
                 continue
-            _atomic_write_text(target, block, mode=0o644)
+            content = (_ANTIGRAVITY_RULE_FRONTMATTER + block) if is_ag_dir_rule else block
+            _atomic_write_text(target, content, mode=0o644)
             targets_summary[label] = {
                 "status": "created",
                 "path": str(target),
@@ -210,7 +226,8 @@ def uninstall_rules(
 
         backup = _create_backup(target, cfg.backup_dir, f"rules_uninstall_{ts}")
         ag_rules_dir = Path(cfg.harnesses.antigravity_rules_dir).expanduser().resolve(strict=False)
-        if not after.strip() and target.name == "chittam.md" and target.parent.resolve(strict=False) == ag_rules_dir:
+        body_without_fm = _FRONTMATTER_RE.sub("", after).strip()
+        if not body_without_fm and target.name == "chittam.md" and target.parent.resolve(strict=False) == ag_rules_dir:
             target.unlink(missing_ok=True)
             targets_summary[label] = {
                 "status": "removed",

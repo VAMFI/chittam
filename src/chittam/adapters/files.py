@@ -12,7 +12,7 @@ import pymupdf
 
 from chittam.atlas import RepoPathIndex
 from chittam.config import compile_privacy_policy, is_path_excluded, redact_secrets
-from chittam.models import AppConfig, CanonicalRepo, DocumentRecord, MediaType, RepoTier, SyncStats
+from chittam.models import AppConfig, CanonicalRepo, ChunkRecord, DocumentRecord, MediaType, RepoTier, SyncStats
 from chittam.adapters import (
     build_contextual_header,
     chunk_code,
@@ -79,13 +79,37 @@ _NOISE_FILENAMES = frozenset(
 _NOISE_SUFFIXES = (
     ".min.js",
     ".min.css",
+    ".bundle.js",
+    ".chunk.js",
     ".map",
     ".g.dart",
     ".freezed.dart",
     ".pb.go",
+    "_pb2.py",
+    "_pb2.pyi",
+    "_pb2_grpc.py",
 )
 
-_NOISE_DIR_NAMES = frozenset({"coverage", "htmlcov", "storybook-static", ".expo", ".fvm"})
+_NOISE_DIR_NAMES = frozenset(
+    {
+        "coverage",
+        "htmlcov",
+        "storybook-static",
+        ".expo",
+        ".fvm",
+        "cassettes",
+        "site-packages",
+        "vendor",
+        "third_party",
+        "bower_components",
+        ".terraform",
+        ".tox",
+        ".nox",
+        ".eggs",
+    }
+)
+_STRUCTURED_TEXT_CAP_EXTS = frozenset({".json", ".yaml", ".yml", ".csv"})
+_STRUCTURED_TEXT_MAX_BYTES = 150_000
 
 _IMAGE_NOISE_RE = re.compile(
     r"(?:favicon|ic_launcher|mipmap|appiconset|xcassets|app[-_]?icon|icon[-_]?app|icon[-_]?maskable|play[-_]?icon|splash|badge|emoji|spinner|placeholder|@(?:1|2|3)x|(?:^|[/_-])(?:16|24|32|48|64)x(?:16|24|32|48|64)(?:[._/-]|$)|web/icons/)",
@@ -120,6 +144,7 @@ class FileContext:
     vision_fn: Callable[[Path, str], str] | None = None
     image_cache_lookup: Callable[[str], str | None] | None = None
     code_count_by_repo: dict[str, int] | None = None
+    loose_root_key: str | None = None
     new_images_captioned: int = 0
 
 
@@ -176,6 +201,13 @@ def _read_text_limited(path: Path, max_bytes: int) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
+def _cap_chunks(chunks: list[ChunkRecord], cfg: AppConfig) -> list[ChunkRecord]:
+    limit = int(getattr(cfg.privacy, "max_chunks_per_doc", 0) or 0)
+    if limit > 0 and len(chunks) > limit:
+        return chunks[:limit]
+    return chunks
+
+
 def _handle_markdown(path: Path, ctx: FileContext) -> DocumentRecord | None:
     raw = _read_text_limited(path, ctx.cfg.privacy.max_text_file_bytes)
     if not raw:
@@ -188,13 +220,16 @@ def _handle_markdown(path: Path, ctx: FileContext) -> DocumentRecord | None:
     tier = ctx.repo.tier if ctx.repo else RepoTier.REFERENCE
     updated_at = normalize_iso_timestamp(None, fallback_mtime=_file_mtime(path))
     doc_id = make_doc_id("file_md", str(path))
-    chunks = chunk_markdown_or_text(
-        doc_id=doc_id,
-        text=text,
-        project_id=proj_id,
-        canonical_tier=tier,
-        path_or_uri=str(path),
-        updated_at=updated_at,
+    chunks = _cap_chunks(
+        chunk_markdown_or_text(
+            doc_id=doc_id,
+            text=text,
+            project_id=proj_id,
+            canonical_tier=tier,
+            path_or_uri=str(path),
+            updated_at=updated_at,
+        ),
+        ctx.cfg,
     )
     if not chunks:
         return None
@@ -216,8 +251,8 @@ def _handle_markdown(path: Path, ctx: FileContext) -> DocumentRecord | None:
 
 def _handle_text(path: Path, ctx: FileContext) -> DocumentRecord | None:
     max_bytes = ctx.cfg.privacy.max_text_file_bytes
-    if path.suffix.lower() == ".json":
-        max_bytes = min(max_bytes, 150_000)
+    if path.suffix.lower() in _STRUCTURED_TEXT_CAP_EXTS:
+        max_bytes = min(max_bytes, _STRUCTURED_TEXT_MAX_BYTES)
     raw = _read_text_limited(path, max_bytes)
     if not raw:
         return None
@@ -229,13 +264,16 @@ def _handle_text(path: Path, ctx: FileContext) -> DocumentRecord | None:
     tier = ctx.repo.tier if ctx.repo else RepoTier.REFERENCE
     updated_at = normalize_iso_timestamp(None, fallback_mtime=_file_mtime(path))
     doc_id = make_doc_id("file_txt", str(path))
-    chunks = chunk_markdown_or_text(
-        doc_id=doc_id,
-        text=text,
-        project_id=proj_id,
-        canonical_tier=tier,
-        path_or_uri=str(path),
-        updated_at=updated_at,
+    chunks = _cap_chunks(
+        chunk_markdown_or_text(
+            doc_id=doc_id,
+            text=text,
+            project_id=proj_id,
+            canonical_tier=tier,
+            path_or_uri=str(path),
+            updated_at=updated_at,
+        ),
+        ctx.cfg,
     )
     if not chunks:
         return None
@@ -255,13 +293,24 @@ def _handle_text(path: Path, ctx: FileContext) -> DocumentRecord | None:
     )
 
 
+def _code_cap_key(repo: CanonicalRepo | None, loose_root_key: str | None, cfg: AppConfig) -> tuple[str | None, int]:
+    if repo is not None:
+        cap = (
+            min(cfg.privacy.max_code_files_per_repo, 15)
+            if repo.tier == RepoTier.ARCHIVE
+            else cfg.privacy.max_code_files_per_repo
+        )
+        return repo.project_id, cap
+    loose_cap = int(getattr(cfg.privacy, "max_loose_code_files_per_root", 0) or 0)
+    if loose_root_key and loose_cap > 0:
+        return f"__loose__:{loose_root_key}", loose_cap
+    return None, 0
+
+
 def _handle_code(path: Path, ctx: FileContext) -> DocumentRecord | None:
-    if ctx.code_count_by_repo is not None and ctx.repo is not None:
-        count = ctx.code_count_by_repo.get(ctx.repo.project_id, 0)
-        cap = ctx.cfg.privacy.max_code_files_per_repo
-        if ctx.repo.tier == RepoTier.ARCHIVE:
-            cap = min(cap, 15)
-        if count >= cap:
+    cap_key, cap = _code_cap_key(ctx.repo, ctx.loose_root_key, ctx.cfg)
+    if ctx.code_count_by_repo is not None and cap_key is not None and cap > 0:
+        if ctx.code_count_by_repo.get(cap_key, 0) >= cap:
             return None
 
     raw = _read_text_limited(path, ctx.cfg.privacy.max_text_file_bytes)
@@ -271,23 +320,24 @@ def _handle_code(path: Path, ctx: FileContext) -> DocumentRecord | None:
     if not text:
         return None
 
-    if ctx.code_count_by_repo is not None and ctx.repo is not None:
-        ctx.code_count_by_repo[ctx.repo.project_id] = (
-            ctx.code_count_by_repo.get(ctx.repo.project_id, 0) + 1
-        )
+    if ctx.code_count_by_repo is not None and cap_key is not None and cap > 0:
+        ctx.code_count_by_repo[cap_key] = ctx.code_count_by_repo.get(cap_key, 0) + 1
 
     proj_id = ctx.repo.project_id if ctx.repo else None
     tier = ctx.repo.tier if ctx.repo else RepoTier.REFERENCE
     updated_at = normalize_iso_timestamp(None, fallback_mtime=_file_mtime(path))
     doc_id = make_doc_id("file_code", str(path))
-    chunks = chunk_code(
-        doc_id=doc_id,
-        text=text,
-        suffix=path.suffix.lower(),
-        project_id=proj_id,
-        canonical_tier=tier,
-        path_or_uri=str(path),
-        updated_at=updated_at,
+    chunks = _cap_chunks(
+        chunk_code(
+            doc_id=doc_id,
+            text=text,
+            suffix=path.suffix.lower(),
+            project_id=proj_id,
+            canonical_tier=tier,
+            path_or_uri=str(path),
+            updated_at=updated_at,
+        ),
+        ctx.cfg,
     )
     if not chunks:
         return None
@@ -352,13 +402,16 @@ def _handle_pdf(path: Path, ctx: FileContext) -> DocumentRecord | None:
     tier = ctx.repo.tier if ctx.repo else RepoTier.REFERENCE
     updated_at = normalize_iso_timestamp(None, fallback_mtime=_file_mtime(path))
     doc_id = make_doc_id("file_pdf", str(path))
-    chunks = chunk_markdown_or_text(
-        doc_id=doc_id,
-        text=full_text,
-        project_id=proj_id,
-        canonical_tier=tier,
-        path_or_uri=str(path),
-        updated_at=updated_at,
+    chunks = _cap_chunks(
+        chunk_markdown_or_text(
+            doc_id=doc_id,
+            text=full_text,
+            project_id=proj_id,
+            canonical_tier=tier,
+            path_or_uri=str(path),
+            updated_at=updated_at,
+        ),
+        ctx.cfg,
     )
     if not chunks:
         return None
@@ -581,6 +634,7 @@ def _check_stat_unchanged(
     *,
     file_stat: os.stat_result | None = None,
     existing_projects: dict[str, str | None] | None = None,
+    loose_root_key: str | None = None,
 ) -> str | None:
     if not existing_stats:
         return None
@@ -616,16 +670,13 @@ def _check_stat_unchanged(
     if int(st.st_mtime_ns) != int(prev_mtime_ns) or int(st.st_size) != int(prev_size):
         return None
 
-    if spec.media_type == MediaType.CODE and repo is not None:
-        count = code_counts.get(repo.project_id, 0)
-        cap = (
-            min(cfg.privacy.max_code_files_per_repo, 15)
-            if repo.tier == RepoTier.ARCHIVE
-            else cfg.privacy.max_code_files_per_repo
-        )
-        if count >= cap:
-            return None
-        code_counts[repo.project_id] = count + 1
+    if spec.media_type == MediaType.CODE:
+        cap_key, cap = _code_cap_key(repo, loose_root_key, cfg)
+        if cap_key is not None and cap > 0:
+            count = code_counts.get(cap_key, 0)
+            if count >= cap:
+                return None
+            code_counts[cap_key] = count + 1
 
     return candidate_doc_id
 
@@ -737,6 +788,7 @@ def load_file_docs(
         dir_repo: CanonicalRepo | None,
         *,
         is_symlink: bool,
+        loose_root_key: str | None = None,
     ) -> None:
         # Enforce privacy exclusions BEFORE stat() or reading!
         if not is_symlink:
@@ -798,6 +850,7 @@ def load_file_docs(
             cfg=cfg,
             file_stat=entry_stat,
             existing_projects=existing_projects,
+            loose_root_key=loose_root_key,
         )
         if unchanged_id is not None:
             if unchanged_doc_ids is not None:
@@ -822,6 +875,7 @@ def load_file_docs(
             vision_fn=vision_fn,
             image_cache_lookup=image_cache_lookup,
             code_count_by_repo=code_counts,
+            loose_root_key=loose_root_key,
         )
         doc = spec.handler(real_file, ctx)
         if doc is not None:
@@ -874,7 +928,13 @@ def load_file_docs(
                             sync_stats.skipped_excluded += 1
                         continue
                     if entry.is_file(follow_symlinks=True):
-                        _process_scandir_file(entry, depth_in_root=0, dir_repo=home_repo, is_symlink=is_sym)
+                        _process_scandir_file(
+                            entry,
+                            depth_in_root=0,
+                            dir_repo=home_repo,
+                            is_symlink=is_sym,
+                            loose_root_key=str(resolved_root),
+                        )
                 except OSError:
                     continue
             continue
@@ -929,6 +989,7 @@ def load_file_docs(
                                 depth_in_root=depth,
                                 dir_repo=dir_repo,
                                 is_symlink=is_sym,
+                                loose_root_key=str(resolved_root),
                             )
                     except OSError:
                         continue

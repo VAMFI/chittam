@@ -93,10 +93,11 @@ uv run chittam sync
 uv run chittam doctor
 ```
 
-**Connect your agents, activate routing rules, and keep the index fresh** (backs up every config file first):
+**Connect your agents, put `chittam` on PATH, activate routing rules, and keep the index fresh** (backs up every config file first):
 
 ```bash
-uv run chittam install-harnesses   # registers MCP + writes CHITTAM.md & routing blocks in GEMINI.md, CLAUDE.md, AGENTS.md
+uv run chittam install-cli         # optional: symlinks `chittam` & `chittam-mcp` into ~/.local/bin
+uv run chittam install-harnesses   # registers MCP + writes CHITTAM.md & routing blocks in GEMINI.md/rules, CLAUDE.md, AGENTS.md
 uv run chittam install-rules --file /path/to/repo/AGENTS.md  # optional: also wire a specific repo's AGENTS.md
 uv run chittam watch               # real-time FSEvents/inotify incremental sync
 uv run chittam install-launchd     # macOS: periodic safety-net sync every 30 minutes
@@ -125,11 +126,12 @@ uv tool install leann-core --with leann       # compact vector index export
 | `chittam decide <project> <topic> "<statement>"` | Record a decision (supersedes prior active decision on that topic; semantically indexed) |
 | `chittam decisions` | List current decisions (`--all` for history) |
 | `chittam status` | Index size, counts, USearch vector state, and background sync status |
-| `chittam doctor` | Non-destructive diagnostics across config, SQLite/USearch parity, Ollama, TCC, and harnesses |
+| `chittam doctor` | Non-destructive diagnostics across config, SQLite/USearch parity, Ollama, TCC, CLI PATH, and harnesses |
 | `chittam compact` | Prune orphan vector blobs, compact USearch, checkpoint WAL, and `VACUUM` SQLite |
 | `chittam reindex-vectors` | Rebuild `vectors.usearch` completely offline from SQLite |
+| `chittam install-cli` | Symlink `chittam` and `chittam-mcp` from the `.venv` into `~/.local/bin` |
 | `chittam install-harnesses` / `uninstall-harnesses` | Wire/unwire MCP in Antigravity, Codex, Claude Code (`--with-rules` by default) |
-| `chittam install-rules` / `uninstall-rules` | Write `~/.config/chittam/CHITTAM.md` and wire routing blocks into `GEMINI.md`, `CLAUDE.md`, `AGENTS.md` |
+| `chittam install-rules` / `uninstall-rules` | Write `~/.config/chittam/CHITTAM.md` and wire progressive `model_decision` / routing blocks |
 | `chittam install-launchd` / `uninstall-launchd` | Enable or disable scheduled sync (macOS) |
 | `chittam benchmark [--synthetic] [--rerank]` | Measure retrieval quality, latency, and privacy leakage |
 | `chittam mcp` | Run the MCP server on stdio |

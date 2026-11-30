@@ -53,6 +53,11 @@ privacy:
     - Pods
     - DerivedData
     - .cache
+    - site-packages
+    - cassettes
+    - vendor
+    - third_party
+    - .terraform
     - tax
     - taxes
   exclude_file_patterns:
@@ -82,6 +87,8 @@ privacy:
   max_image_bytes: 20000000
   max_images_per_sync: 15
   max_code_files_per_repo: 250
+  max_loose_code_files_per_root: 300
+  max_chunks_per_doc: 200
   max_embed_chunks_per_sync: 6000
   embed_tiers:
     - active

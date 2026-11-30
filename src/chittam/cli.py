@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -393,6 +395,66 @@ def reindex_vectors_cmd(
         f"Rebuilt {report['rebuilt']} vectors ({report['vector_backend']}, "
         f"dim={report['dim']}, dtype={report['dtype']}, {report['vector_index_bytes']} bytes)"
     )
+
+
+@app.command("install-cli")
+def install_cli_cmd(
+    bin_dir: Path = typer.Option(
+        Path("~/.local/bin"),
+        "--bin-dir",
+        help="Target directory on PATH for `chittam` and `chittam-mcp` symlinks.",
+    ),
+    json_out: bool = typer.Option(False, "--json", help="Emit JSON output."),
+) -> None:
+    """Symlink `chittam` and `chittam-mcp` from the active virtualenv onto PATH."""
+    target_dir = bin_dir.expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    venv_bin_candidates = [
+        Path(sys.executable).resolve().parent,
+        Path(__file__).resolve().parents[2] / ".venv" / "bin",
+    ]
+    linked: dict[str, str] = {}
+    missing: list[str] = []
+    for exe_name in ("chittam", "chittam-mcp"):
+        src: Path | None = None
+        for cand_dir in venv_bin_candidates:
+            cand = cand_dir / exe_name
+            if cand.exists() and os.access(cand, os.X_OK):
+                src = cand
+                break
+        if src is None:
+            missing.append(exe_name)
+            continue
+        dst = target_dir / exe_name
+        if dst.is_symlink() or dst.exists():
+            if dst.is_symlink() and dst.resolve(strict=False) == src.resolve(strict=False):
+                linked[exe_name] = str(dst)
+                continue
+            dst.unlink()
+        dst.symlink_to(src)
+        linked[exe_name] = str(dst)
+
+    path_entries = [
+        str(Path(p).expanduser().resolve(strict=False))
+        for p in os.environ.get("PATH", "").split(os.pathsep)
+        if p
+    ]
+    on_path = str(target_dir.resolve(strict=False)) in path_entries
+    payload = {
+        "bin_dir": str(target_dir),
+        "on_path": on_path,
+        "linked": linked,
+        "missing": missing,
+    }
+    if json_out:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    for name, dst in linked.items():
+        typer.echo(f"Linked {name} -> {dst}")
+    for name in missing:
+        typer.echo(f"Warning: {name} executable not found next to {sys.executable}", err=True)
+    if not on_path:
+        typer.echo(f"Note: add {target_dir} to your shell PATH.", err=True)
 
 
 @app.command("install-harnesses")

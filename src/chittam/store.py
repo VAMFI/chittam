@@ -1070,7 +1070,7 @@ class ChittamStore:
         preserve_uri_prefixes: set[str] | None = None,
         preserve_harnesses: set[str] | None = None,
     ) -> int:
-        """Remove documents not in keep_doc_ids (preserving protected media, prefixes, or harnesses)."""
+        """Remove documents not in keep_doc_ids using batched FTS5/SQLite deletes."""
         preserved = preserve_media_types or set()
         preserved_harnesses = preserve_harnesses or set()
         prefixes = tuple(p.rstrip("/") for p in (preserve_uri_prefixes or ()) if p)
@@ -1088,17 +1088,80 @@ class ChittamStore:
                 "SELECT doc_id, uri, media_type, source_harness FROM documents"
             ).fetchall()
             to_delete = [
-                row["doc_id"]
+                str(row["doc_id"])
                 for row in rows
                 if row["doc_id"] not in keep_doc_ids
                 and row["media_type"] not in preserved
                 and row["source_harness"] not in preserved_harnesses
                 and not _matches_prefix(str(row["uri"]))
             ]
-        deleted = 0
-        for doc_id in to_delete:
-            if self.delete_document(doc_id, _save_vec=False):
-                deleted += 1
+        if not to_delete:
+            return 0
+
+        batch_size = 400
+        to_delete_set = set(to_delete)
+        removed_keys: list[int] = []
+        fts_rowids: list[int] = []
+        has_null_fts = False
+
+        with self._lock, self.conn:
+            for i in range(0, len(to_delete), batch_size):
+                batch = to_delete[i : i + batch_size]
+                ph = ", ".join("?" for _ in batch)
+                ve_rows = self.conn.execute(
+                    f"""
+                    SELECT vec_key FROM vector_entries
+                    WHERE +target_type = 'chunk'
+                      AND target_id IN (SELECT chunk_id FROM chunks WHERE doc_id IN ({ph}))
+                    """,
+                    batch,
+                ).fetchall()
+                if ve_rows:
+                    keys_batch = [int(r["vec_key"]) for r in ve_rows]
+                    removed_keys.extend(keys_batch)
+                    k_ph = ", ".join("?" for _ in keys_batch)
+                    self.conn.execute(f"DELETE FROM vector_entries WHERE vec_key IN ({k_ph})", keys_batch)
+
+                fts_rows = self.conn.execute(
+                    f"SELECT fts_rowid FROM chunks WHERE doc_id IN ({ph})",
+                    batch,
+                ).fetchall()
+                for r in fts_rows:
+                    if r["fts_rowid"] is None:
+                        has_null_fts = True
+                    else:
+                        fts_rowids.append(int(r["fts_rowid"]))
+
+            if has_null_fts:
+                # One linear scan over chunks_fts replaces N full FTS5 scans when legacy rows lack fts_rowid.
+                known_set = set(fts_rowids)
+                for row in self.conn.execute("SELECT rowid, doc_id FROM chunks_fts").fetchall():
+                    if str(row["doc_id"]) in to_delete_set:
+                        rid = int(row["rowid"])
+                        if rid not in known_set:
+                            known_set.add(rid)
+                            fts_rowids.append(rid)
+
+            for i in range(0, len(fts_rowids), batch_size):
+                r_batch = fts_rowids[i : i + batch_size]
+                r_ph = ", ".join("?" for _ in r_batch)
+                self.conn.execute(f"DELETE FROM chunks_fts WHERE rowid IN ({r_ph})", r_batch)
+
+            deleted = 0
+            for i in range(0, len(to_delete), batch_size):
+                batch = to_delete[i : i + batch_size]
+                ph = ", ".join("?" for _ in batch)
+                self.conn.execute(
+                    f"DELETE FROM chunk_embeddings WHERE chunk_id IN (SELECT chunk_id FROM chunks WHERE doc_id IN ({ph}))",
+                    batch,
+                )
+                self.conn.execute(f"DELETE FROM chunks WHERE doc_id IN ({ph})", batch)
+                cur = self.conn.execute(f"DELETE FROM documents WHERE doc_id IN ({ph})", batch)
+                deleted += int(cur.rowcount)
+
+            if removed_keys:
+                self._remove_vec_keys_unlocked(removed_keys, save_index=False)
+
         with self._lock:
             self._flush_vec_index()
         return deleted
@@ -2158,12 +2221,14 @@ class ChittamStore:
         supersedes_topic: bool = True,
     ) -> DecisionRecord:
         """Record a bitemporal decision, closing any prior active decision for (project_id, topic)."""
+        clean_pid = project_id.strip()
+        clean_topic = topic.strip()
         now = datetime.now().astimezone().isoformat()
         decision_id = f"dec_{uuid.uuid4().hex[:12]}"
         record = DecisionRecord(
             decision_id=decision_id,
-            project_id=project_id,
-            topic=topic,
+            project_id=clean_pid,
+            topic=clean_topic,
             statement=statement,
             source_harness=source_harness,
             valid_from=now,
@@ -2177,9 +2242,9 @@ class ChittamStore:
                     """
                     UPDATE decisions
                     SET valid_to = ?, superseded_by = ?
-                    WHERE project_id = ? AND topic = ? AND valid_to IS NULL
+                    WHERE LOWER(project_id) = LOWER(?) AND LOWER(topic) = LOWER(?) AND valid_to IS NULL
                     """,
-                    (now, decision_id, project_id, topic),
+                    (now, decision_id, clean_pid, clean_topic),
                 )
             self.conn.execute(
                 """
@@ -2211,14 +2276,14 @@ class ChittamStore:
         clauses: list[str] = []
         params: list[Any] = []
         if isinstance(project_id, (list, tuple)):
-            clean_pids = [str(p) for p in project_id if p]
+            clean_pids = [str(p).strip() for p in project_id if str(p).strip()]
             if clean_pids:
-                ph = ", ".join("?" for _ in clean_pids)
-                clauses.append(f"project_id IN ({ph})")
+                ph = ", ".join("LOWER(?)" for _ in clean_pids)
+                clauses.append(f"LOWER(project_id) IN ({ph})")
                 params.extend(clean_pids)
         elif project_id is not None:
-            clauses.append("project_id = ?")
-            params.append(project_id)
+            clauses.append("LOWER(project_id) = LOWER(?)")
+            params.append(project_id.strip())
         if active_only:
             clauses.append("valid_to IS NULL")
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -2244,6 +2309,8 @@ class ChittamStore:
             )
             img_cache_count = int(self.conn.execute("SELECT COUNT(*) FROM image_cache").fetchone()[0])
             last_updated = self.conn.execute("SELECT MAX(updated_at) FROM documents").fetchone()[0]
+            page_count = int(self.conn.execute("PRAGMA page_count;").fetchone()[0])
+            freelist_count = int(self.conn.execute("PRAGMA freelist_count;").fetchone()[0])
 
             media_rows = self.conn.execute(
                 "SELECT media_type, COUNT(*) AS cnt FROM documents GROUP BY media_type"
@@ -2259,9 +2326,11 @@ class ChittamStore:
         db_size = self.db_path.stat().st_size if self.db_path.exists() else 0
         vec_size = self.vector_index_path.stat().st_size if self.vector_index_path.exists() else 0
         dim_raw = meta.get("active_embedding_dim")
+        freelist_ratio = round(freelist_count / page_count, 4) if page_count > 0 else 0.0
         return {
             "db_path": str(self.db_path),
             "db_size_bytes": db_size,
+            "freelist_ratio": freelist_ratio,
             "vector_index_path": str(self.vector_index_path),
             "vector_index_bytes": vec_size,
             "vector_backend": self.vector_backend,
