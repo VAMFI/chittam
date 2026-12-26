@@ -442,6 +442,7 @@ def chunk_code(
 from chittam.adapters.antigravity import load_antigravity_docs  # noqa: E402
 from chittam.adapters.claude_code import load_claude_code_docs  # noqa: E402
 from chittam.adapters.codex import load_codex_docs  # noqa: E402
+from chittam.adapters.local_transcripts import load_local_transcripts  # noqa: E402
 from chittam.adapters.files import MEDIA_HANDLERS, load_file_docs, load_single_file_doc  # noqa: E402
 
 
@@ -476,6 +477,7 @@ def collect_all_documents(
     _collect("antigravity", lambda: load_antigravity_docs(cfg, atlas))
     _collect("codex", lambda: load_codex_docs(cfg, atlas))
     _collect("claude_code", lambda: load_claude_code_docs(cfg, atlas))
+    _collect("local_transcripts", lambda: load_local_transcripts(cfg, atlas))
     _collect(
         "files",
         lambda: load_file_docs(

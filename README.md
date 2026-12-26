@@ -1,15 +1,15 @@
 # Chittam (चित्तम्)
 
-**One local memory for all your AI coding agents.**
+**Local-first shared project memory for AI agents.**
 
-Chittam indexes your repositories, notes, PDFs, screenshots, and past agent conversations **on your own machine**, then lets Antigravity, Codex, and Claude Code search all of it through one MCP server. Nothing leaves your computer unless you explicitly opt in.
+Recall what happened, which decisions were made and why, and where to find the supporting evidence. Chittam is not a language model, a tool registry, or a central agent controller.
+
+Chittam indexes your repositories, notes, PDFs, screenshots, and past agent conversations **on your own machine**, then lets Antigravity, Codex, and Claude Code search all of it through one MCP server. Processing defaults to local services. Treat selected inputs, model endpoints and exported artifacts as trust boundaries; review your configuration before indexing personal data.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![MCP](https://img.shields.io/badge/MCP-stdio-purple.svg)](https://modelcontextprotocol.io)
 [![Local-first](https://img.shields.io/badge/privacy-local--first-green.svg)](docs/ARCHITECTURE.md#5-privacy-gate)
-
-> *Chittam* (Sanskrit *citta*) is the part of the mind that stores impressions and memories.
 
 ---
 
@@ -48,6 +48,19 @@ flowchart TD
 ```
 
 More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Optional project-scoped session memory
+
+The latest development update provides a smaller evidence path for agents that only need one project:
+
+- [Explicit local transcript sources](docs/LOCAL_TRANSCRIPTS.md): opt into individual Pi, Codex or FreeHand session files, with verified canonical project ownership, typed text-only turn locators, targeted refresh on change, and withdrawal reconciliation. No automatic discovery of these sources.
+- [Scoped read-only MCP](docs/SCOPED_MCP.md): a separate stdio server with an owner-selected exact project, bounded lexical search and source-chunk retrieval. No global fallback, model calls or memory writes.
+- [Evidence-linked decisions](docs/SCOPED_MCP.md#owner-approved-evidence-linked-decisions): an optional trusted Python writer verifies source fingerprints and prior decision versions before supersession; retrieval reports missing or changed evidence.
+- [Agent-first integration guide](docs/AGENT_FIRST_INTEGRATION.md): start with the smallest supported interface and an isolated project corpus.
+
+Keep the independent generic-scan exclusions after withdrawing typed sources, and keep transcript roots separate from ordinary file discovery. Typed memory requires a trusted numeric-loopback embedding endpoint or lexical-only operation; LEANN export is disabled when typed transcript policy applies. Existing derived artifacts, backups and physical retention require a separate review.
+
+These controls are project filtering and a local ingestion policy, **not** multi-tenant authentication, a filesystem sandbox, complete secret redaction, or secure erasure. Explicit source and provenance validation remains the owner's responsibility. Current evidence is bounded synthetic testing; no universal performance or compatibility guarantee is claimed. Review the guides and test a disposable corpus before using live data.
 
 ## Built on existing tools, not a rewrite
 

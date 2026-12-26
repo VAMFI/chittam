@@ -16,3 +16,35 @@ build/
 .env
 .env.*
 eval/results*.json
+
+# Local-only operator context (not versioned project guidance).
+/mem/
+/AGENTS.md
+
+# Generated Chittam stores and derived local indexes.
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+vectors.usearch
+vectors.usearch.lock
+leann_corpus.jsonl
+leann_index/
+
+# Specific local evaluation/backup outputs; keep test fixtures and scripts trackable.
+/chittam-eval-*/
+/eval/snapshots/
+/eval/sample-manifest.json
+/eval/structural-questions.json
+/eval/owner-only-pilot-receipt.json
+/eval/local-semantic-receipt.md
+/eval/independent-receipt.md
+/eval/migration-readiness-plan.md
+/sample-manifest.json
+/structural-questions.json
+/owner-only-pilot-receipt.json
+/local-semantic-receipt.md
+/independent-receipt.md
+/migration-readiness-plan.md

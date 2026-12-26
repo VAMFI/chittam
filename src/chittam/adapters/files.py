@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -185,7 +186,20 @@ def _is_noise_image_path(path: Path) -> bool:
     return bool(_IMAGE_NOISE_RE.search(path.as_posix()))
 
 
-def _read_text_limited(path: Path, max_bytes: int) -> str | None:
+def _read_text_limited(path: Path, max_bytes: int, *, require_single_link: bool = False) -> str | None:
+    if require_single_link:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= max_bytes:
+                    return None
+                raw = stream.read(max_bytes + 1)
+                if len(raw) > max_bytes or os.fstat(stream.fileno()).st_nlink != 1 or b"\x00" in raw[:4096]:
+                    return None
+                return raw.decode("utf-8", errors="replace")
+        except OSError:
+            return None
     try:
         size = path.stat().st_size
     except OSError:
@@ -209,7 +223,7 @@ def _cap_chunks(chunks: list[ChunkRecord], cfg: AppConfig) -> list[ChunkRecord]:
 
 
 def _handle_markdown(path: Path, ctx: FileContext) -> DocumentRecord | None:
-    raw = _read_text_limited(path, ctx.cfg.privacy.max_text_file_bytes)
+    raw = _read_text_limited(path, ctx.cfg.privacy.max_text_file_bytes, require_single_link=bool(ctx.cfg.generic_scan_exclude_paths or ctx.cfg.local_transcripts))
     if not raw:
         return None
     text = redact_secrets(raw).strip()
@@ -253,7 +267,7 @@ def _handle_text(path: Path, ctx: FileContext) -> DocumentRecord | None:
     max_bytes = ctx.cfg.privacy.max_text_file_bytes
     if path.suffix.lower() in _STRUCTURED_TEXT_CAP_EXTS:
         max_bytes = min(max_bytes, _STRUCTURED_TEXT_MAX_BYTES)
-    raw = _read_text_limited(path, max_bytes)
+    raw = _read_text_limited(path, max_bytes, require_single_link=bool(ctx.cfg.generic_scan_exclude_paths or ctx.cfg.local_transcripts))
     if not raw:
         return None
     text = redact_secrets(raw).strip()
@@ -313,7 +327,7 @@ def _handle_code(path: Path, ctx: FileContext) -> DocumentRecord | None:
         if ctx.code_count_by_repo.get(cap_key, 0) >= cap:
             return None
 
-    raw = _read_text_limited(path, ctx.cfg.privacy.max_text_file_bytes)
+    raw = _read_text_limited(path, ctx.cfg.privacy.max_text_file_bytes, require_single_link=bool(ctx.cfg.generic_scan_exclude_paths or ctx.cfg.local_transcripts))
     if not raw:
         return None
     text = redact_secrets(raw).strip()
@@ -681,6 +695,17 @@ def _check_stat_unchanged(
     return candidate_doc_id
 
 
+def _protected_generic_file_allowed(path: Path, cfg: AppConfig, info=None) -> bool:
+    """Avoid hardlink aliases while the independent transcript boundary is retained."""
+    if not (cfg.generic_scan_exclude_paths or cfg.local_transcripts):
+        return True
+    try:
+        checked = info if info is not None else path.stat()
+        return stat.S_ISREG(checked.st_mode) and checked.st_nlink == 1
+    except OSError:
+        return False
+
+
 def load_single_file_doc(
     path: Path,
     cfg: AppConfig,
@@ -697,6 +722,12 @@ def load_single_file_doc(
         real_file = p.resolve(strict=False)
     except OSError:
         real_file = p
+
+    from chittam.adapters.local_transcripts import generic_exclusion_roots, path_is_excluded, reserved_transcript_path
+    generic_roots = generic_exclusion_roots(cfg)
+    if (path_is_excluded(p, generic_roots) or path_is_excluded(real_file, generic_roots)
+            or reserved_transcript_path(p, cfg) or reserved_transcript_path(real_file, cfg)):
+        return None, None
 
     excl, _ = is_path_excluded(p, cfg.privacy)
     if excl:
@@ -721,7 +752,7 @@ def load_single_file_doc(
 
     prefix = _DOC_PREFIX_BY_MEDIA.get(spec.media_type)
     doc_id = make_doc_id(prefix, str(real_file)) if prefix else None
-    if not real_file.exists() or not real_file.is_file():
+    if not real_file.exists() or not real_file.is_file() or not _protected_generic_file_allowed(real_file, cfg):
         return None, doc_id
 
     if spec.media_type == MediaType.IMAGE and _is_noise_image_path(real_file):
@@ -781,6 +812,8 @@ def load_file_docs(
     deferred_images: list[tuple[int, int, float, Path, CanonicalRepo | None]] = []
     code_counts: dict[str, int] = {}
     repo_index = RepoPathIndex(atlas)
+    from chittam.adapters.local_transcripts import generic_exclusion_roots, path_is_excluded, reserved_transcript_path
+    generic_roots = generic_exclusion_roots(cfg)
 
     def _process_scandir_file(
         entry: os.DirEntry[str],
@@ -834,6 +867,11 @@ def load_file_docs(
             repo = repo_index.match(real_file, resolve_path=False)
             entry_stat = None
 
+        if (path_is_excluded(real_file, generic_roots) or path_is_excluded(Path(entry.path), generic_roots)
+                or (cfg.local_transcripts and (reserved_transcript_path(real_file, cfg) or reserved_transcript_path(Path(entry.path), cfg)))):
+            return
+        if not _protected_generic_file_allowed(real_file, cfg, entry_stat):
+            return
         if real_path_str in seen_real_files:
             return
         seen_real_files.add(real_path_str)
@@ -897,7 +935,7 @@ def load_file_docs(
             _record_unreadable(root)
             sync_stats.errors.append(f"scandir {root}: {exc}")
             continue
-        if not is_dir:
+        if not is_dir or path_is_excluded(resolved_root, generic_roots) or path_is_excluded(root, generic_roots):
             continue
 
         root_excl, _ = privacy_matcher.check(
@@ -945,6 +983,8 @@ def load_file_docs(
             try:
                 real_dir = cur_dir if already_checked else cur_dir.resolve(strict=False)
             except OSError:
+                continue
+            if path_is_excluded(real_dir, generic_roots):
                 continue
             if real_dir in visited_dirs:
                 continue
@@ -1011,6 +1051,8 @@ def load_file_docs(
             code_count_by_repo=code_counts,
         )
         for _, _, _, img_path, img_repo in sorted(deferred_images, key=lambda item: item[:4]):
+            if not _protected_generic_file_allowed(img_path, cfg):
+                continue
             img_ctx.repo = img_repo
             doc = img_spec.handler(img_path, img_ctx)
             if doc is not None:

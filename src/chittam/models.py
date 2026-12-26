@@ -203,6 +203,14 @@ class HarnessesConfig(BaseModel):
     claude_history_path: str = "~/.claude/history.jsonl"
 
 
+class LocalTranscriptSource(BaseModel):
+    """Explicitly authorized transcript file and canonical project binding."""
+
+    harness: Literal["pi", "freehand", "codex"]
+    path: str
+    project_id: str
+
+
 class AppConfig(BaseModel):
     """Top-level Chittam application configuration."""
 
@@ -212,6 +220,8 @@ class AppConfig(BaseModel):
     local_provider: LocalProviderConfig = Field(default_factory=LocalProviderConfig)
     external_provider: ExternalProviderConfig = Field(default_factory=ExternalProviderConfig)
     harnesses: HarnessesConfig = Field(default_factory=HarnessesConfig)
+    local_transcripts: list[LocalTranscriptSource] = Field(default_factory=list)
+    generic_scan_exclude_paths: list[str] = Field(default_factory=list)
     enable_leann_bridge: bool = True
     enable_codegraph: bool = True
     vector_backend: Literal["usearch", "numpy"] = "usearch"

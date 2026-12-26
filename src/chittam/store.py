@@ -627,6 +627,30 @@ class ChittamStore:
             ).fetchall()
             return [str(r["doc_id"]) for r in rows]
 
+    def has_local_transcript_documents(self) -> bool:
+        """Recognize typed local transcript rows independently of current config."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM documents WHERE media_type = 'transcript' AND "
+                "((source_harness = 'pi' AND substr(doc_id, 1, 9) = 'pi_local:') OR "
+                "(source_harness = 'codex' AND substr(doc_id, 1, 12) = 'codex_local:') OR "
+                "(source_harness = 'freehand' AND substr(doc_id, 1, 15) = 'freehand_local:')) LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def get_local_transcript_doc_ids(self, harness: str, path: str) -> set[str]:
+        """Only typed local transcript records for one exact source pathname."""
+        locator = "item" if harness == "freehand" else "line"
+        prefix = f"{path}#{locator}="
+        id_prefix = f"{harness}_local:"
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT doc_id, uri FROM documents WHERE source_harness = ? AND media_type = 'transcript' "
+                "AND substr(uri, 1, ?) = ? AND substr(doc_id, 1, ?) = ?",
+                (harness, len(prefix), prefix, len(id_prefix), id_prefix),
+            ).fetchall()
+            return {str(r["doc_id"]) for r in rows if str(r["uri"])[len(prefix):].isdigit()}
+
     def _ensure_vec_index_for_write(self, dim: int, dtype: str) -> VectorIndex:
         dt = validate_vector_dtype(dtype)
         with self._lock:
