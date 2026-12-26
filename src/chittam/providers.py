@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 import io
+import ipaddress
 import logging
 import os
 import re
 import threading
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Any, Callable, Protocol, runtime_checkable
 
 import httpx
@@ -28,6 +30,19 @@ _DEFAULT_VISION_PROMPT = (
     "2. Visible Text / Labels: any verbatim UI text, code, headings, or diagram labels.\n"
     "3. Keywords: 5-10 relevant technical or topical keywords."
 )
+
+
+def is_numeric_loopback_url(url: str) -> bool:
+    """Literal loopback only: avoid DNS, credentials, queries and URL fragments."""
+    try:
+        parts = urlsplit(url)
+        _ = parts.port  # Validate malformed ports.
+        return (parts.scheme in ("http", "https") and parts.username is None
+                and parts.password is None and not parts.query and not parts.fragment
+                and not parts.path.rstrip("/")
+                and ipaddress.ip_address(parts.hostname or "").is_loopback)
+    except (ValueError, TypeError):
+        return False
 
 
 class ConsentRequiredError(RuntimeError):
@@ -227,6 +242,10 @@ class OllamaEmbeddingProvider:
         url = f"{self.base_url}{path}"
         if self._client is not None:
             return self._client.post(url, json=payload, timeout=self.timeout_seconds)
+        # A loopback endpoint must never be redirected through HTTP_PROXY.
+        if is_numeric_loopback_url(self.base_url):
+            with httpx.Client(timeout=self.timeout_seconds, trust_env=False, follow_redirects=False) as client:
+                return client.post(url, json=payload)
         with httpx.Client(timeout=self.timeout_seconds) as client:
             return client.post(url, json=payload)
 

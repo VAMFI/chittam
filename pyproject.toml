@@ -29,6 +29,7 @@ rerank = ["flashrank>=0.2.10"]
 [project.scripts]
 chittam = "chittam.cli:app"
 chittam-mcp = "chittam.mcp_server:main"
+chittam-mcp-scoped = "chittam.scoped_mcp:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/chittam"]

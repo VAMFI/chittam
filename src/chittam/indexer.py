@@ -19,7 +19,7 @@ from chittam.adapters.files import UNREADABLE_IMAGE_SENTINEL
 from chittam.atlas import build_or_load_atlas, is_atlas_stale, save_atlas
 from chittam.config import redact_secrets
 from chittam.models import AppConfig, ChunkRecord, MediaType, RepoTier, SyncStats
-from chittam.providers import build_embedding_provider, build_vision_provider
+from chittam.providers import build_embedding_provider, build_vision_provider, is_numeric_loopback_url
 from chittam.store import ChittamStore, decision_embedding_text, file_lock
 
 _EMBED_BATCH_SIZE = 32
@@ -84,6 +84,11 @@ def build_leann_export(
     """Export chunk corpus JSONL (and optionally build LEANN index) when leann CLI is available."""
     if not cfg.enable_leann_bridge:
         return {"exported": False, "reason": "disabled_in_config"}
+
+    if cfg.local_transcripts or cfg.generic_scan_exclude_paths or store.has_local_transcript_documents():
+        # No derived LEANN copy in the transcript pilot; old exports must be
+        # explicitly cleaned/rebuilt before enabling LEANN on this data again.
+        return {"exported": False, "reason": "local_transcript_policy_disables_leann"}
 
     leann_bin = _find_leann_cli()
     if not leann_bin:
@@ -197,6 +202,12 @@ def _run_embedding_stage(
     chunk_limit: int | None = None,
     progress_cb: Callable[..., Any] | None = None,
 ) -> None:
+    if cfg.local_transcripts or store.has_local_transcript_documents():
+        # Refuse the whole stage rather than risk selecting private chunks
+        # from a mixed corpus. The caller still gets the lexical index.
+        if use_external or not is_numeric_loopback_url(cfg.local_provider.ollama_base_url):
+            stats.errors.append("local_transcript_embedding_requires_numeric_loopback")
+            return
     try:
         ep = build_embedding_provider(cfg, use_external=use_external)
     except Exception as exc:
@@ -566,6 +577,15 @@ def _sync_changed_paths_locked(
     claude_proj_dir = Path(cfg.harnesses.claude_projects_dir).expanduser()
     claude_hist_path = Path(cfg.harnesses.claude_history_path).expanduser()
 
+    from chittam.adapters.local_transcripts import explicit_transcript_paths, load_local_transcripts
+    reserved = explicit_transcript_paths(cfg)
+    changed = {Path(raw).expanduser() for raw in paths}
+    local_sources = [
+        source for source in cfg.local_transcripts
+        if Path(source.path) in changed
+        or (source.harness == "freehand" and Path(source.path).parent / "session.json" in changed)
+    ]
+
     refresh_ag = False
     refresh_codex = False
     refresh_claude = False
@@ -573,6 +593,8 @@ def _sync_changed_paths_locked(
 
     for raw in paths:
         p = Path(raw).expanduser()
+        if p in reserved:
+            continue
         if _is_under_dir(p, ag_dir):
             refresh_ag = True
         elif _is_under_dir(p, codex_dir):
@@ -587,8 +609,28 @@ def _sync_changed_paths_locked(
         existing_stats = store.get_document_stat_index()
         existing_projects = store.get_document_projects()
         vision_fn: Callable[[Path, str], str] | None = None
-        if not skip_vision:
+        if not skip_vision and file_candidates:
             vision_fn, _ = _build_vision_helper(cfg, store, False, stats)
+
+        # Reconcile only changed explicit sources. No ordinary root walk.
+        if local_sources:
+            typed_cfg = cfg.model_copy(update={"local_transcripts": local_sources})
+            typed_docs = load_local_transcripts(typed_cfg, atlas)
+            old_ids = set()
+            for source in local_sources:
+                old_ids.update(store.get_local_transcript_doc_ids(source.harness, source.path))
+            for stale_id in old_ids - {doc.doc_id for doc in typed_docs}:
+                store.delete_document(stale_id, _save_vec=False)
+            for doc in typed_docs:
+                stats.scanned_docs += 1
+                prev = existing_stats.get(doc.doc_id)
+                tier = doc.canonical_tier.value
+                if prev is not None and prev[2] == doc.sha256 and prev[3] == tier and existing_projects.get(doc.doc_id) == doc.project_id:
+                    stats.skipped_unchanged += 1
+                    continue
+                store.upsert_document(doc, _save_vec=False)
+                stats.indexed_docs += 1
+                stats.chunks_written += len(doc.chunks)
 
         harness_docs: list[Any] = []
         if refresh_ag:

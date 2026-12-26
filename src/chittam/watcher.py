@@ -7,6 +7,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from chittam.adapters.files import _NOISE_DIR_NAMES, _is_noise_file
+from chittam.adapters.local_transcripts import (
+    generic_exclusion_roots, path_is_excluded,
+    overlapping_transcript_has_boundary, _safe_path,
+)
 from chittam.config import is_path_excluded
 from chittam.indexer import sync_changed_paths
 from chittam.models import AppConfig, SyncStats
@@ -52,7 +56,7 @@ def _dedupe_nested_roots(paths: list[Path]) -> list[Path]:
     return kept
 
 
-def build_watch_roots(cfg: AppConfig) -> list[Path]:
+def _ordinary_watch_roots(cfg: AppConfig) -> list[Path]:
     """Return deduplicated existing scan subdirectories and harness dirs to monitor recursively."""
     roots: list[Path] = []
     try:
@@ -85,6 +89,36 @@ def build_watch_roots(cfg: AppConfig) -> list[Path]:
     return _dedupe_nested_roots(roots)
 
 
+def _explicit_watch_paths(cfg: AppConfig) -> set[Path]:
+    """Only opted-in file paths and their required ownership sidecars."""
+    # Refuse unsafe or unbounded directory roots. Missing files can appear
+    # later if their immediate parent already exists.
+    paths: set[Path] = set()
+    for source in cfg.local_transcripts:
+        path = Path(source.path)
+        # Never expand a single selected file into a recursive whole-home or
+        # whole-filesystem watcher. Use an explicit dedicated source parent.
+        if path.parent == Path.home().resolve(strict=False) or path.parent == Path(path.anchor):
+            continue
+        if not overlapping_transcript_has_boundary(source, cfg):
+            continue
+        if not _safe_path(path, cfg) or not _safe_path(path.parent, cfg, directory=True):
+            continue
+        paths.add(path)
+        if source.harness == "freehand":
+            sidecar = path.parent / "session.json"
+            if _safe_path(sidecar, cfg):
+                paths.add(sidecar)
+    return paths
+
+
+def build_watch_roots(cfg: AppConfig) -> list[Path]:
+    """Watch ordinary roots plus existing parents of explicitly opted-in files."""
+    roots = _ordinary_watch_roots(cfg)
+    roots.extend(p.parent for p in _explicit_watch_paths(cfg) if p.parent.is_dir())
+    return _dedupe_nested_roots(roots)
+
+
 def should_watch_path(
     path: Path | str,
     cfg: AppConfig,
@@ -96,6 +130,12 @@ def should_watch_path(
         resolved = p.resolve(strict=False)
     except OSError:
         resolved = p
+
+    # A configured exact path can be hidden; generic privacy still applies.
+    if p in _explicit_watch_paths(cfg):
+        return True
+    if path_is_excluded(p, generic_exclusion_roots(cfg)) or path_is_excluded(resolved, generic_exclusion_roots(cfg)):
+        return False
 
     excl, _ = is_path_excluded(resolved, cfg.privacy)
     if excl:
@@ -140,9 +180,27 @@ def run_watcher(
     if not roots:
         return
     h_roots = _harness_dirs(cfg)
+    ordinary_roots = _ordinary_watch_roots(cfg)
+    explicit_paths = _explicit_watch_paths(cfg)
+    from watchfiles import Change
 
-    def _watch_filter(_change: Any, raw_path: str) -> bool:
-        return should_watch_path(Path(raw_path), cfg, harness_roots=h_roots)
+    def _selected_explicit(change: Any, p: Path) -> set[Path]:
+        # Preserve the original event path on replacement/deletion, even if it
+        # now points elsewhere. The reader will reject symlinks and prune it.
+        if p in explicit_paths:
+            return {p}
+        if change == Change.deleted:
+            return {src for src in explicit_paths if p == src.parent}
+        return set()
+
+    def _watch_filter(change: Any, raw_path: str) -> bool:
+        p = Path(raw_path)
+        if _selected_explicit(change, p):
+            return True
+        # Parent watches introduced solely for explicit files must not enable
+        # generic collection of sibling files, journals, or other sessions.
+        return (any(root == p or root in p.parents for root in ordinary_roots)
+                and should_watch_path(p, cfg, harness_roots=h_roots))
 
     for changes in watch(
         *(str(r) for r in roots),
@@ -153,12 +211,18 @@ def run_watcher(
         recursive=True,
         ignore_permission_denied=True,
     ):
-        changed_paths = [Path(p) for _change, p in changes]
+        changed_paths: set[Path] = set()
+        for change, raw_path in changes:
+            p = Path(raw_path)
+            if not _watch_filter(change, raw_path):
+                continue
+            explicit = _selected_explicit(change, p)
+            changed_paths.update(explicit or {p})
         if not changed_paths:
             continue
         batch_stats = sync_changed_paths(
             cfg,
-            changed_paths,
+            sorted(changed_paths),
             skip_embeddings=skip_embeddings,
             skip_vision=skip_vision,
         )
